@@ -73,10 +73,14 @@ class Handler(BaseHTTPRequestHandler):
 class LimitedServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
+    # The SLO is sized for 24 concurrent queries; the extra headroom absorbs
+    # connection setup and transient bursts by queueing instead of closing
+    # sockets, which would force the repair desk to re-report model numbers.
+    max_in_flight = 64
 
     def __init__(self, address, handler):
         from threading import BoundedSemaphore
-        self.slots = BoundedSemaphore(24)
+        self.slots = BoundedSemaphore(self.max_in_flight)
         super().__init__(address, handler)
 
     def process_request(self, request, address):

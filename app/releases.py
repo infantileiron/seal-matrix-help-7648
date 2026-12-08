@@ -1,3 +1,4 @@
+from app.cache import SNAPSHOTS
 from app.errors import Conflict, Missing
 from app.inventory import change_number, rows_at_head, snapshot_digest
 from app.jsoncodec import dump, integer, load
@@ -32,15 +33,45 @@ def all_releases(db):
 
 
 def materialized(db, generation):
-    return [(row["document_id"], row["sequence"], load(row["body"])) for row in db.execute(
-        "SELECT * FROM release_documents WHERE generation=? ORDER BY document_id", (generation,))]
+    return [(row["document_id"], row["sequence"], load(row["body"])) for row in
+            db.execute(
+                "SELECT document_id,sequence,body FROM release_documents "
+                "WHERE generation=? ORDER BY document_id", (generation,))]
+
+
+def _raw_materialized(db, generation):
+    # Raw stored bytes are compared directly during verification so divergence
+    # is detected without re-parsing up to 2000 JSON payloads on every query.
+    return [(row["document_id"], row["sequence"], row["body"]) for row in db.execute(
+        "SELECT document_id,sequence,body FROM release_documents "
+        "WHERE generation=? ORDER BY document_id", (generation,))]
+
+
+def _snapshot_cache_key(db, generation):
+    # The connection string is the database file path used by Store.connect.
+    origin = db.execute("PRAGMA database_list").fetchone()["file"]
+    return (origin or str(db), generation)
 
 
 def checked_snapshot(db, release):
-    rows = materialized(db, release["generation"])
-    if snapshot_digest(rows) != release["checksum"]:
-        raise Conflict("Published snapshot does not match its checksum")
-    return rows
+    generation = release["generation"]
+    expected = release["checksum"]
+    key = _snapshot_cache_key(db, generation)
+
+    def load_cached():
+        raw = _raw_materialized(db, generation)
+        rows = [(key_, sequence, load(body)) for key_, sequence, body in raw]
+        if snapshot_digest(rows) != expected:
+            raise Conflict("Published snapshot does not match its checksum")
+        return {"rows": rows, "raw": raw}
+
+    def verify(entry):
+        # Re-read durable storage and prove it still matches the cached bytes.
+        if _raw_materialized(db, generation) != entry["raw"]:
+            SNAPSHOTS.invalidate(key)
+            raise Conflict("Published snapshot does not match its checksum")
+
+    return SNAPSHOTS.get_or_load(key, load_cached, verifier=verify)["rows"]
 
 
 def publish(db, revision, expected, actor, reason="publish", target=None):

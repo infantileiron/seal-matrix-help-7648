@@ -1,10 +1,15 @@
+from app.cache import _TTLOrderedCache
 from app.domain.contracts import DEMOS
 from app.domain.engine import evaluate
+from app.domain.evidence import authorized_records
 from app.errors import BusinessError, Missing
 from app.jsoncodec import dump, object_value
 from app.policies import get
-from app.postings import lookup
 from app.releases import active, checked_snapshot
+
+# Authorized row sets are derived only from an immutable generation's records,
+# an immutable policy revision and the caller's role, so they are reusable.
+AUTHORIZED = _TTLOrderedCache()
 
 
 def context_for(actor, current, query):
@@ -15,12 +20,24 @@ def context_for(actor, current, query):
     return context
 
 
-def execute(query, rows, policy, context):
+def execute(query, rows, policy, context, cacheable=False):
     query = object_value(query, "query")
     if sum(len(str(key)) for key in query) > 1500 or len(dump(query).encode("utf-8")) > 16000:
         raise BusinessError("Query exceeds its size limit")
+    role = context.get("role", "viewer")
     try:
-        result = object_value(evaluate(query, rows, policy, context), "result")
+        if cacheable:
+            # Freshness is inherited: snapshots and policies are re-verified on
+            # every call, and an immutable (generation, revision, role) key can
+            # never map to a different row set.
+            scoped = AUTHORIZED.get_or_load(
+                (context.get("generation", 0), context.get("revision", 0), role),
+                lambda: authorized_records(rows, policy, role))
+        else:
+            # Preview and release checks evaluate unpublished drafts: never
+            # key a reusable cache on their tentative generation context.
+            scoped = authorized_records(rows, policy, role)
+        result = object_value(evaluate(query, scoped, policy, context), "result")
         items = result.get("items")
         if not isinstance(items, list) or any(not isinstance(item, dict) or
              not isinstance(item.get("id"), str) or not item["id"] for item in items):
@@ -39,10 +56,7 @@ def live_search(db, query, actor):
     rows = checked_snapshot(db, current)
     policy = get(db, current["revision"])
     context = context_for(actor, current, query)
-    label = query.get("text", "") or ""
-    if isinstance(label, str):
-        context["lexical_ids"] = lookup(db, current["generation"], label)
-    result = execute(query, [body for _, _, body in rows], policy, context)
+    result = execute(query, [body for _, _, body in rows], policy, context, cacheable=True)
     return {**result, "generation": current["generation"], "revision": current["revision"],
             "snapshot": current["checksum"]}
 

@@ -1,3 +1,4 @@
+from app.cache import POLICIES
 from app.errors import BusinessError, Missing
 from app.jsoncodec import digest, dump, integer, load, object_value
 
@@ -17,10 +18,22 @@ def stage(db, document, actor):
 
 def get(db, revision):
     integer(revision, "revision", 1)
-    row = db.execute("SELECT body FROM policies WHERE revision=?", (revision,)).fetchone()
-    if row is None:
-        raise Missing("Policy revision does not exist")
-    return load(row["body"])
+
+    def load_policy():
+        row = db.execute("SELECT body FROM policies WHERE revision=?", (revision,)).fetchone()
+        if row is None:
+            raise Missing("Policy revision does not exist")
+        return row["body"]
+
+    def verify(raw):
+        row = db.execute("SELECT body FROM policies WHERE revision=?", (revision,)).fetchone()
+        if row is None or row["body"] != raw:
+            raise Missing("Policy revision does not exist")
+
+    origin = db.execute("PRAGMA database_list").fetchone()["file"]
+    raw = POLICIES.get_or_load((origin or str(db), revision), load_policy,
+                               verifier=verify, ttl=0.0)
+    return load(raw)
 
 
 def inventory(db):
